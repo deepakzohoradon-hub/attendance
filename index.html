@@ -223,7 +223,7 @@ setInterval(async () => { // idle sleep + frozen-camera recovery
 /* ---- scan ---- */
 const record = async (eid, qr, manual) => {
   const t = Date.now(), e = emps[eid], day = workDay(t), name = e ? e.n + ' (' + eid + ')' : eid;
-  if (e && e.x) { show('bad', 'DO NOT LET IN', name, 'Left the company or card is blocked'); beep(false); return; }
+  if (e && e.x) { show('bad', 'DO NOT LET IN', name, e.w || 'Left the company or card is blocked'); beep(false); return; }
   const times = BYDAY.get(eid + '|' + day) || [], prev = times.length ? Math.max(...times) : 0;
   if (prev && t - prev < 3 * 6e4) { show('warn', 'Already scanned', name, 'Scanned at ' + hm(prev)); beep(true); return; }
   const frame = grab(); // the person in front of the camera, right now
