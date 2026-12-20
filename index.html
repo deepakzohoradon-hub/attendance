@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="hi-Latn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Attendance</title><link rel="manifest" href="manifest.json"><link rel="icon" href="icon-192.png"><meta name="theme-color" content="#0f1b33">
 <script src="html5-qrcode.min.js"></script><script src="piexif.js"></script>
 <style>
@@ -7,11 +7,14 @@
 main{max-width:480px;margin:0 auto;padding:10px 12px 24px}
 header{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:40px}h1{font-size:17px;margin:0}
 #net{font-size:13px;padding:5px 10px;border-radius:12px;background:#12713f}#net.off{background:#8a5200}
-#reader{border-radius:10px;overflow:hidden;background:#000;min-height:200px;margin-top:6px}
-#res{margin-top:10px;border-radius:10px;padding:12px;min-height:190px;background:#1d2d50;display:flex;gap:14px;align-items:center}
+#cam{position:relative;margin-top:6px;border-radius:10px;overflow:hidden;background:#000;min-height:260px;display:flex;align-items:center;justify-content:center}
+#reader{width:100%}#cam.off #reader{display:none}
+#go{width:190px;height:190px;border-radius:50%;font-size:30px;letter-spacing:1px;background:#ffd966;color:#1f3864;box-shadow:0 0 0 8px rgba(255,217,102,.25)}
+#cam:not(.off) #go{display:none}
+#idle{position:absolute;bottom:6px;left:0;right:0;text-align:center;font-size:13px;color:#cfd8ea}
+#res{margin-top:10px;border-radius:10px;padding:14px;min-height:130px;background:#1d2d50}
 #res.in{background:#12713f}#res.out{background:#1f4fa3}#res.warn{background:#8a5200}#res.bad{background:#a61b1b}
-#res img{width:124px;height:150px;object-fit:cover;border-radius:8px;border:3px solid #fff;flex:none}
-.k{font-size:25px;font-weight:bold}.n{font-size:21px;margin:3px 0}.s{font-size:15px;line-height:1.4}
+.k{font-size:27px;font-weight:bold}.n{font-size:23px;margin:4px 0}.s{font-size:16px;line-height:1.4}
 #bar{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:10px;text-align:center}
 #bar div{background:#1d2d50;border-radius:8px;padding:8px 4px;font-size:13px}#bar b{display:block;font-size:22px}#pb.red{background:#a61b1b}
 button{font:inherit;font-weight:bold;border:0;border-radius:8px;padding:13px 10px;background:#ffd966;color:#1f3864;cursor:pointer;width:100%}
@@ -24,28 +27,50 @@ input{width:100%;font-size:17px;padding:12px;border:0;border-radius:8px;color:#1
 </style></head><body><main>
 <header><h1 id="co">Attendance</h1><span id="net"></span></header>
 <div id="alert" role="alert" hidden></div>
-<div id="reader"></div>
+<div id="cam" class="off"><div id="reader"></div><button id="go">SCAN</button><div id="idle"></div></div>
 <div id="res" role="status" aria-live="polite"></div>
-<div id="bar"><div id="pb"><b id="pend">0</b>Pending<br><small id="ppend">Photo 0</small></div><div><b id="cin">0</b>Aaj aaye</div><div><b id="last">-</b>Last sync</div></div>
-<div class="row"><button id="nocard">Card nahi laaya</button><button id="sync" class="g">Sync karo</button></div>
-<div class="row"><button id="bak" class="g">Backup file</button><button id="upd" class="g">List update</button></div>
-<section id="pick" hidden><input id="q" placeholder="Naam ya Emp ID likho" aria-label="Naam ya Emp ID" autocomplete="off"><div id="hits"></div><button id="close" class="g" style="margin-top:12px">Band karo</button></section>
+<div id="bar"><div id="pb"><b id="pend">0</b>Pending<br><small id="ppend">Photo 0</small></div><div><b id="cin">0</b>Today in</div><div><b id="last">-</b>Last sync</div></div>
+<div class="row"><button id="nocard">No card</button><button id="sync" class="g">Sync now</button></div>
+<div class="row"><button id="bak" class="g">Backup file</button><button id="upd" class="g">Update list</button></div>
+<section id="pick" hidden><input id="q" placeholder="Type name or Emp ID" aria-label="Name or Emp ID" autocomplete="off"><div id="hits"></div><button id="close" class="g" style="margin-top:12px">Close</button></section>
 </main><script>
-const $ = (i) => document.getElementById(i), DAY_CHANGE = 5, BATCH = 25, KEEP_DAYS = 14;
+/*
+ * Guard phone scan app.
+ * Fast path on every scan (target well under 1 second): read QR -> pause camera -> grab the frame ->
+ * save the scan in the phone -> show name + ID. The photo (stamp + EXIF + JPEG) is made in the background.
+ * Everything the screen needs is kept in memory, so the phone never re-reads all stored scans or photos.
+ */
+const $ = (i) => document.getElementById(i), BATCH = 25, KEEP_DAYS = 14, IDLE_SEC = 60, COOL_MS = 1200;
 let uploading = false, contactAt = 0, db, cfg = null, emps = {}, busy = false, syncing = false, listing = false, audio = null, lastText = '', lastAt = 0;
+const SCANS = new Map(), META = new Map(), BYDAY = new Map(); // in memory: scans, photo info, "EID|day" -> scan times
 
-/* ---- phone storage ---- */
+/* ---- phone storage (IndexedDB) ---- */
 const openDb = () => new Promise((ok, no) => {
-  const r = indexedDB.open('qr-attendance', 2);
-  r.onupgradeneeded = () => { const d = r.result, has = (n) => d.objectStoreNames.contains(n);
-    if (!has('kv')) d.createObjectStore('kv'); if (!has('photo')) d.createObjectStore('photo'); if (!has('scan')) d.createObjectStore('scan', { keyPath: 'sid' });
-    if (!has('shot')) d.createObjectStore('shot', { keyPath: 'sid' }); }; // shot = har scan ki photo
+  const r = indexedDB.open('qr-attendance', 3);
+  r.onupgradeneeded = (ev) => {
+    const d = r.result, has = (n) => d.objectStoreNames.contains(n);
+    if (!has('kv')) d.createObjectStore('kv');
+    if (!has('scan')) d.createObjectStore('scan', { keyPath: 'sid' });
+    if (!has('shot')) d.createObjectStore('shot', { keyPath: 'sid' }); // photo bytes only
+    if (!has('meta')) { // photo info without bytes (new in v3): copy from old photo records
+      const m = d.createObjectStore('meta', { keyPath: 'sid' });
+      if (ev.oldVersion > 0 && has('shot')) r.transaction.objectStore('shot').openCursor().onsuccess = (e) => {
+        const c = e.target.result; if (!c) return;
+        const { blob, ...info } = c.value; m.put(info); c.continue();
+      };
+    }
+    if (has('photo')) d.deleteObjectStore('photo'); // employee photos are not used any more (guard checks the card photo)
+  };
   r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
 });
 const tx = (st, mode, fn) => new Promise((ok, no) => { const t = db.transaction(st, mode), q = fn(t.objectStore(st)); t.oncomplete = () => ok(q && q.result); t.onerror = t.onabort = () => no(t.error); });
-const get = (st, k) => tx(st, 'readonly', (s) => s.get(k)), put = (st, v, k) => tx(st, 'readwrite', (s) => s.put(v, k)), all = (st) => tx(st, 'readonly', (s) => s.getAll());
-const workDay = (t) => { const d = new Date(t - DAY_CHANGE * 36e5); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
+const get = (st, k) => tx(st, 'readonly', (s) => s.get(k)), put = (st, v, k) => tx(st, 'readwrite', (s) => s.put(v, k)), all = (st) => tx(st, 'readonly', (s) => s.getAll()), del = (st, k) => tx(st, 'readwrite', (s) => s.delete(k));
+const dayChange = () => (cfg && Number(cfg.dayChange)) || 8; // same "Day change hour" as the sheet
+const workDay = (t) => { const d = new Date(t - dayChange() * 36e5); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
 const hm = (t) => new Date(t).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+const index = (s) => { if (!s.eid) return; const k = s.eid + '|' + workDay(s.t); (BYDAY.get(k) || BYDAY.set(k, []).get(k)).push(s.t); };
+const putScan = async (s) => { await put('scan', s); if (!SCANS.has(s.sid)) index(s); SCANS.set(s.sid, s); };
+const putMeta = async (m) => { await put('meta', m); META.set(m.sid, m); };
 
 /* ---- server ---- */
 const api = async (body) => {
@@ -56,67 +81,81 @@ const api = async (body) => {
   } finally { clearTimeout(to); }
 };
 const warn = (m) => { $('alert').textContent = m || ''; $('alert').hidden = !m; };
-const clock = (server) => { const d = Math.round((Date.now() - server) / 6e4); if (Math.abs(d) > 3) warn('Phone ka time ' + Math.abs(d) + ' minute galat hai. Settings mein Automatic date & time ON karo.'); else warn(''); };
+const clock = (server) => { const d = Math.round((Date.now() - server) / 6e4); if (Math.abs(d) > 3) warn('Phone time is wrong by ' + Math.abs(d) + ' minutes. Turn ON Automatic date & time in phone Settings.'); else warn(''); };
+const pendingPhotos = () => [...META.values()].filter((x) => !x.up).length;
 const sync = async () => {
   if (syncing || !cfg) return; syncing = true;
   try {
     for (;;) {
-      const q = (await all('scan')).filter((s) => !s.done).sort((x, y) => x.t - y.t), p = q.slice(0, BATCH); if (!p.length) break;
-      const r = await api({ action: 'sync', device: cfg.device, now: Date.now(), pending: q.length - p.length, photoPending: (await all('shot')).filter((x) => !x.up).length, scans: p.map(({ sid, qr, id, m, t, ph }) => ({ sid, qr, id, m, t, ph })) });
+      const now = Date.now(); // a scan whose photo is still being made waits a few seconds (so its photo hash goes with it)
+      const q = [...SCANS.values()].filter((s) => !s.done && !(s.pp && now - s.t < 15000)).sort((x, y) => x.t - y.t), p = q.slice(0, BATCH); if (!p.length) break;
+      const r = await api({ action: 'sync', device: cfg.device, now, pending: q.length - p.length, photoPending: pendingPhotos(), scans: p.map(({ sid, qr, id, m, t, ph }) => ({ sid, qr, id, m, t, ph })) });
       if (!r.ok) { if (!r.auth) warn(r.msg); break; }
-      const got = new Set(r.accepted); // sirf server ne "mil gaya" bola tabhi pending se hatao
+      const got = new Set(r.accepted); // only "received" scans leave pending
       if (!p.some((s) => got.has(s.sid))) break;
-      for (const s of p) if (got.has(s.sid)) await put('scan', { ...s, done: Date.now() });
-      contactAt = Date.now(); await put('kv', contactAt, 'lastSync'); clock(r.serverNow); await stats();
+      for (const s of p) if (got.has(s.sid)) await putScan({ ...SCANS.get(s.sid), done: Date.now() });
+      contactAt = Date.now(); await put('kv', contactAt, 'lastSync'); clock(r.serverNow); stats();
     }
-  } catch (e) { /* internet nahi: pending rahega, baad mein dobara */ }
-  syncing = false; await stats(); upload();
+  } catch (e) { /* no internet: stays pending, sent later */ }
+  syncing = false; stats(); upload();
 };
-/* ---- har scan ki photo: frame + patti + EXIF, phone mein save, phir Drive ---- */
+
+/* ---- scan photo: frame now, JPEG + stamp + EXIF in the background ---- */
 const p2 = (n) => String(n).padStart(2, '0');
 const parts = (t) => { const d = new Date(t); return { day: d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()), time: p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) }; };
 const ascii = (s) => String(s || '').replace(/[^\x20-\x7E]/g, '?');
 const sha = async (b) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', b))].map((x) => x.toString(16).padStart(2, '0')).join('');
-const shoot = async (s, name, kind) => {
-  const v = document.querySelector('#reader video');
-  if (!v || !v.videoWidth) return null;
+const video = () => { const v = document.querySelector('#reader video'); return v && v.videoWidth ? v : null; };
+/** Copy the camera frame right now (fast). Returns a canvas with space for the stamp, or null. */
+const grab = () => {
+  const v = video(); if (!v) return null;
   const w = Math.min(800, v.videoWidth), h = Math.round(v.videoHeight * w / v.videoWidth), bar = Math.max(44, Math.round(h * .12)), c = document.createElement('canvas');
-  c.width = w; c.height = h + bar; const x = c.getContext('2d'); x.drawImage(v, 0, 0, w, h);
-  const { day, time } = parts(s.t), fs = Math.round(bar * .36);
-  x.fillStyle = '#0f1b33'; x.fillRect(0, h, w, bar); x.fillStyle = '#fff'; x.font = 'bold ' + fs + 'px Arial'; x.textBaseline = 'top';
-  x.fillText(s.eid + '  ' + (name || '') + '  ' + kind + (s.m ? '  MANUAL' : '  QR'), 8, h + bar * .1);
-  x.font = fs + 'px Arial'; x.fillText(day + '  ' + time + '  #' + s.sid.slice(-4), 8, h + bar * .54);
-  let url = c.toDataURL('image/jpeg', .62);
-  try { // photo ke andar details (EXIF)
-    const dt = day.replace(/-/g, ':') + ' ' + time, z = {}, e = {};
-    z[piexif.ImageIFD.ImageDescription] = ascii([s.eid, name, kind, s.m ? 'MANUAL' : 'QR', s.sid].join(' | '));
-    z[piexif.ImageIFD.Make] = 'Attendance Scan'; z[piexif.ImageIFD.DateTime] = dt;
-    e[piexif.ExifIFD.DateTimeOriginal] = dt; e[piexif.ExifIFD.UserComment] = 'ASCII\0\0\0' + ascii('Scan ID ' + s.sid);
-    url = piexif.insert(piexif.dump({ '0th': z, Exif: e }), url);
-  } catch (err) { /* EXIF na bane to bhi photo rahe */ }
-  const blob = await (await fetch(url)).blob(), hash = await sha(await blob.arrayBuffer());
-  const file = [s.eid || 'UNKNOWN', day, time.replace(/:/g, '-'), kind, s.sid.slice(-4)].join('_') + '.jpg';
-  return { sid: s.sid, t: s.t, file, kind, blob, hash, up: 0 };
+  c.width = w; c.height = h + bar; c.getContext('2d').drawImage(v, 0, 0, w, h); c.dataset.h = h; c.dataset.bar = bar; return c;
 };
-const b64 = async (blob) => { const u = new Uint8Array(await blob.arrayBuffer()); let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode.apply(null, u.subarray(i, i + 32768)); return btoa(s); };
+const toBlob = (c) => new Promise((ok) => c.toBlob(ok, 'image/jpeg', .62));
+const binStr = async (blob) => { const u = new Uint8Array(await blob.arrayBuffer()); let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode.apply(null, u.subarray(i, i + 32768)); return s; };
+/** Stamp + JPEG + EXIF, save photo, then attach its hash to the scan and send. Runs after the guard already sees the result. */
+const finishPhoto = async (s, c, name, kind) => {
+  try {
+    const h = +c.dataset.h, bar = +c.dataset.bar, x = c.getContext('2d'), { day, time } = parts(s.t), fs = Math.round(bar * .36);
+    x.fillStyle = '#0f1b33'; x.fillRect(0, h, c.width, bar); x.fillStyle = '#fff'; x.font = 'bold ' + fs + 'px Arial'; x.textBaseline = 'top';
+    x.fillText(s.eid + '  ' + (name || '') + '  ' + kind + (s.m ? '  MANUAL' : '  QR'), 8, h + bar * .1);
+    x.font = fs + 'px Arial'; x.fillText(day + '  ' + time + '  #' + s.sid.slice(-4), 8, h + bar * .54);
+    let bin = await binStr(await toBlob(c));
+    try { // details inside the photo (EXIF)
+      const dt = day.replace(/-/g, ':') + ' ' + time, z = {}, e = {};
+      z[piexif.ImageIFD.ImageDescription] = ascii([s.eid, name, kind, s.m ? 'MANUAL' : 'QR', s.sid].join(' | '));
+      z[piexif.ImageIFD.Make] = 'Attendance Scan'; z[piexif.ImageIFD.DateTime] = dt;
+      e[piexif.ExifIFD.DateTimeOriginal] = dt; e[piexif.ExifIFD.UserComment] = 'ASCII\0\0\0' + ascii('Scan ID ' + s.sid);
+      bin = piexif.insert(piexif.dump({ '0th': z, Exif: e }), bin);
+    } catch (err) { /* photo is kept even without EXIF */ }
+    const u = Uint8Array.from(bin, (ch) => ch.charCodeAt(0)), blob = new Blob([u], { type: 'image/jpeg' }), hash = await sha(u);
+    const file = [s.eid || 'UNKNOWN', day, time.replace(/:/g, '-'), kind, s.sid.slice(-4)].join('_') + '.jpg';
+    await put('shot', { sid: s.sid, blob }); await putMeta({ sid: s.sid, t: s.t, file, kind, hash, up: 0 });
+    const cur = SCANS.get(s.sid); await putScan({ ...cur, ph: hash, pp: 0 });
+  } catch (e) { const cur = SCANS.get(s.sid); if (cur) await putScan({ ...cur, pp: 0 }); }
+  stats(); sync();
+};
+const b64 = async (blob) => btoa(await binStr(blob));
 const upload = async () => {
   if (uploading || syncing || !cfg) return; uploading = true;
   try {
-    const done = new Set((await all('scan')).filter((s) => s.done).map((s) => s.sid)); // scan pehle sheet mein ho, tab photo
-    for (const p of (await all('shot')).filter((p) => !p.up && done.has(p.sid)).sort((a, b) => a.t - b.t)) {
-      const r = await api({ action: 'photo', device: cfg.device, sid: p.sid, k: p.kind, data: await b64(p.blob) });
-      if (r.ok) await put('shot', { ...p, up: Date.now(), link: r.link || '' });
-      else if (r.drop) await put('shot', { ...p, up: -1, err: r.msg }); // server ne mana kiya: dobara mat bhejo, backup mein rahegi
+    for (const m of [...META.values()].filter((m) => !m.up && SCANS.get(m.sid) && SCANS.get(m.sid).done).sort((a, b) => a.t - b.t)) { // scan in the sheet first, then its photo
+      const shot = await get('shot', m.sid); if (!shot) { await putMeta({ ...m, up: -1, err: 'photo missing' }); continue; }
+      const r = await api({ action: 'photo', device: cfg.device, sid: m.sid, k: m.kind, data: await b64(shot.blob) });
+      if (r.ok) await putMeta({ ...m, up: Date.now(), link: r.link || '' });
+      else if (r.drop) await putMeta({ ...m, up: -1, err: r.msg }); // server said no: keep in backup, do not resend
       else break;
-      await stats();
+      stats();
     }
-  } catch (e) { /* net nahi: baad mein */ }
-  uploading = false; await stats();
+  } catch (e) { /* no internet: later */ }
+  uploading = false; stats();
 };
-/* ---- backup: phone ki saari photo + scan list ek zip mein ---- */
+
+/* ---- backup: all scans + photos in one zip ---- */
 const crcT = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
 const crc = (u) => { let c = 0xFFFFFFFF; for (let i = 0; i < u.length; i++) c = crcT[(c ^ u[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
-const zip = (files) => { // bina compression (JPEG pehle se chhota hai)
+const zip = (files) => { // no compression (JPEG is already small)
   const out = [], dir = []; let off = 0;
   const le = (n, b) => { const a = new Uint8Array(b); for (let i = 0; i < b; i++) a[i] = (n >>> (8 * i)) & 255; return a; };
   for (const f of files) {
@@ -128,112 +167,132 @@ const zip = (files) => { // bina compression (JPEG pehle se chhota hai)
   const d = dir.flat(), dl = d.reduce((s, x) => s + x.length, 0);
   return new Blob([...out, ...d, le(0x06054b50, 4), le(0, 4), le(files.length, 2), le(files.length, 2), le(dl, 4), le(off, 4), le(0, 2)], { type: 'application/zip' });
 };
+/** Employee list (ID, name, department, card check) for offline use. No employee photos: the guard checks the card photo. */
 const loadList = async (loud) => {
   if (listing || !cfg) return; listing = true;
   try {
     const r = await api({ action: 'list' });
     if (r.ok) {
-      const old = emps; emps = Object.fromEntries(r.list.map((e) => [e.id, e])); cfg.company = r.company;
+      emps = Object.fromEntries(r.list.map((e) => [e.id, e])); cfg.company = r.company; if (r.dayChange) cfg.dayChange = r.dayChange;
       await put('kv', emps, 'emps'); await put('kv', cfg, 'cfg'); await put('kv', Date.now(), 'listAt'); $('co').textContent = r.company; clock(r.serverNow);
-      const need = []; for (const e of r.list) if (e.p && !e.x) { const c = await get('photo', e.id); if (!c || c.p !== e.p) need.push(e); }
-      for (let i = 0; i < need.length; i += 8) {
-        const part = need.slice(i, i + 8), ph = await api({ action: 'photos', ids: part.map((e) => e.id) }); if (!ph.ok) break;
-        for (const e of part) if (ph.photos[e.id]) await put('photo', { p: e.p, u: ph.photos[e.id] }, e.id);
-        if (loud) show('', 'Photo aa rahi hain', '', Math.min(i + 8, need.length) + ' / ' + need.length);
-      }
-      if (loud) show('', 'List update ho gayi', '', r.list.filter((e) => !e.x).length + ' employee. Ab bina internet bhi chalega.');
-    } else if (loud) show('bad', 'List nahi aayi', '', r.msg);
-  } catch (e) { if (loud) show('warn', 'Internet nahi hai', '', 'Purani list se kaam chalta rahega'); }
+      if (loud) show('', 'List updated', '', r.list.filter((e) => !e.x).length + ' employees. Works without internet now.');
+    } else if (loud) show('bad', 'List not received', '', r.msg);
+  } catch (e) { if (loud) show('warn', 'No internet', '', 'The old list keeps working'); }
   listing = false;
 };
 
 /* ---- screen ---- */
-const show = (cls, k, n, s, photo) => {
+const show = (cls, k, n, s) => {
   const r = $('res'); r.className = cls; r.textContent = '';
-  if (photo) { const i = new Image(); i.src = photo; i.alt = 'Photo'; r.appendChild(i); }
-  const b = document.createElement('div'); r.appendChild(b);
-  [['k', k], ['n', n], ['s', s]].forEach(([c, t]) => { if (t) { const d = document.createElement('div'); d.className = c; d.textContent = t; b.appendChild(d); } });
+  [['k', k], ['n', n], ['s', s]].forEach(([c, t]) => { if (t) { const d = document.createElement('div'); d.className = c; d.textContent = t; r.appendChild(d); } });
 };
 const beep = (good) => { try { audio = audio || new AudioContext(); const o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = good ? 880 : 220; g.gain.value = .25; o.connect(g); g.connect(audio.destination); o.start(); o.stop(audio.currentTime + (good ? .15 : .5)); } catch (e) {} if (navigator.vibrate) navigator.vibrate(good ? 80 : [200, 80, 200]); };
+/** Counters from memory only (no database reads). */
 const stats = async () => {
-  const s = await all('scan'), p = s.filter((x) => !x.done).length, today = workDay(Date.now());
-  const ph = (await all('shot')).filter((x) => !x.up).length;
+  const today = workDay(Date.now()), sc = [...SCANS.values()], p = sc.filter((x) => !x.done).length, ph = pendingPhotos();
   $('pend').textContent = p; $('ppend').textContent = 'Photo ' + ph; $('pb').className = p || ph ? 'red' : '';
-  $('cin').textContent = new Set(s.filter((x) => x.eid && workDay(x.t) === today).map((x) => x.eid)).size;
+  $('cin').textContent = new Set(sc.filter((x) => x.eid && workDay(x.t) === today).map((x) => x.eid)).size;
   const l = await get('kv', 'lastSync'); $('last').textContent = l ? hm(l) : '-';
-  $('net').textContent = navigator.onLine ? 'Online' : 'Offline, scan chalu hai'; $('net').className = navigator.onLine ? '' : 'off';
+  $('net').textContent = navigator.onLine ? 'Online' : 'Offline, scanning still works'; $('net').className = navigator.onLine ? '' : 'off';
 };
 
+/* ---- camera: off until SCAN is pressed, sleeps after IDLE_SEC without a scan ---- */
+let qrc = null, camOn = false, camStarting = false, idleAt = 0, wdT = -1, wdAt = 0;
+const camera = async () => {
+  if (camOn || camStarting) return; camStarting = true; $('cam').classList.remove('off'); $('idle').textContent = 'Opening camera...';
+  try {
+    qrc = qrc || new Html5Qrcode('reader', { formatsToSupport: [0], experimentalFeatures: { useBarCodeDetectorIfSupported: true }, verbose: false });
+    await qrc.start({ facingMode: 'environment' }, { fps: 8, qrbox: (w, h) => { const s = Math.floor(Math.min(w, h) * .92); return { width: s, height: s }; }, videoConstraints: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } } }, onScan, () => {});
+    camOn = true; idleAt = Date.now();
+  } catch (e) { $('cam').classList.add('off'); show('bad', 'Camera did not open', '', 'Give Camera permission to this app in phone Settings. (' + e + ')'); }
+  camStarting = false;
+};
+const stopCamera = async () => { if (!camOn) return; camOn = false; try { await qrc.stop(); } catch (e) {} $('cam').classList.add('off'); $('idle').textContent = ''; };
+const waitVideo = async (ms) => { const end = Date.now() + ms; while (!video() && Date.now() < end) await new Promise((r) => setTimeout(r, 100)); return video(); };
+const pauseCam = () => { try { if (camOn) qrc.pause(true); } catch (e) {} };
+const resumeCam = () => { try { if (camOn) qrc.resume(); } catch (e) {} };
+setInterval(async () => { // idle sleep + frozen-camera recovery
+  if (!camOn) return;
+  const left = IDLE_SEC - Math.floor((Date.now() - idleAt) / 1000);
+  if (left <= 0 && !busy && $('pick').hidden) { await stopCamera(); show('', 'Camera off (saving battery)', '', 'Press SCAN to scan'); return; }
+  $('idle').textContent = 'Camera turns off in ' + left + ' sec';
+  const v = video(), paused = qrc && qrc.getState && qrc.getState() === 3;
+  if (v && !paused && !busy) { if (v.currentTime === wdT) { if (Date.now() - wdAt > 3000) { await stopCamera(); await camera(); } } else { wdT = v.currentTime; wdAt = Date.now(); } }
+}, 1000);
 
 /* ---- scan ---- */
 const record = async (eid, qr, manual) => {
-  const t = Date.now(), e = emps[eid], day = workDay(t);
-  if (e && e.x) { show('bad', 'ANDAR MAT BHEJO', e.n + ' (' + eid + ')', 'Company chhod chuka hai ya card band hai'); beep(false); return; }
-  const mine = (await all('scan')).filter((s) => s.eid === eid && workDay(s.t) === day).sort((a, b) => a.t - b.t), prev = mine[mine.length - 1];
-  const ph = e ? await get('photo', eid) : null, name = e ? e.n + ' (' + eid + ')' : eid;
-  if (prev && t - prev.t < 3 * 6e4) { show('warn', 'Pehle hi ho gaya', name, hm(prev.t) + ' par scan hua tha', ph && ph.u); beep(true); return; }
-  const kind = mine.length ? 'OUT' : 'IN', s = { sid: crypto.randomUUID(), qr: manual ? '' : qr, id: manual ? eid : '', m: manual ? 1 : 0, t, eid };
-  let shot = null; try { shot = await shoot(s, e ? e.n : '', kind); } catch (x) { shot = null; }
-  if (shot) { s.ph = shot.hash; await put('shot', shot); }
-  await put('scan', s); // pehle phone mein save
+  const t = Date.now(), e = emps[eid], day = workDay(t), name = e ? e.n + ' (' + eid + ')' : eid;
+  if (e && e.x) { show('bad', 'DO NOT LET IN', name, 'Left the company or card is blocked'); beep(false); return; }
+  const times = BYDAY.get(eid + '|' + day) || [], prev = times.length ? Math.max(...times) : 0;
+  if (prev && t - prev < 3 * 6e4) { show('warn', 'Already scanned', name, 'Scanned at ' + hm(prev)); beep(true); return; }
+  const frame = grab(); // the person in front of the camera, right now
+  const kind = times.length ? 'OUT' : 'IN', s = { sid: crypto.randomUUID(), qr: manual ? '' : qr, id: manual ? eid : '', m: manual ? 1 : 0, t, eid, pp: frame ? 1 : 0 };
+  await putScan(s); // saved in the phone first
   const bad = e && !manual && (await sha(new TextEncoder().encode(qr))) !== e.h;
-  if (!e) show('warn', 'SAVE HUA', name, 'Naam phone ki list mein nahi. Net aane par "List update" dabao.');
-  else if (bad) show('warn', 'CARD CHECK KARO', name, 'Purana ya galat card lagta hai. Chehra milao. Scan save hua.', ph && ph.u);
-  else show(kind === 'IN' ? 'in' : 'out', kind + '  ' + hm(t), name, e.d + (ph ? ' | Chehra milao' : ' | Photo nahi hai'), ph && ph.u);
-  beep(!bad); await stats(); sync();
+  if (!e) show('warn', 'SAVED', name, 'Name not in the phone list. Press "Update list" when internet is on.');
+  else if (bad) show('warn', 'CHECK THE CARD', name, 'Old or wrong card. Match the face with the card photo. Scan is saved.');
+  else show(kind === 'IN' ? 'in' : 'out', kind + '  ' + hm(t), name, (e.d ? e.d + ' | ' : '') + 'Match face with card photo');
+  beep(!bad); idleAt = Date.now(); stats();
+  if (frame) setTimeout(() => finishPhoto(s, frame, e ? e.n : '', kind), 0); else sync();
 };
 const onScan = async (text) => {
   if (busy || (text === lastText && Date.now() - lastAt < 5000)) return;
-  busy = true; lastText = text;
+  busy = true; lastText = text; pauseCam();
   try {
     const p = text.split('|');
     if (p[0] === 'ATTSETUP' && p.length === 3 && /^https:\/\/script\.google\.com\/.+\/exec$/.test(p[1])) {
-      const pend = (await all('scan')).filter((s) => !s.done).length;
-      const dev = (cfg && cfg.device) || 'Phone ' + Math.random().toString(36).slice(2, 6).toUpperCase(); // sirf Phone_Status ke liye, photo mein nahi
+      const pend = [...SCANS.values()].filter((s) => !s.done).length;
+      const dev = (cfg && cfg.device) || 'Phone ' + Math.random().toString(36).slice(2, 6).toUpperCase(); // only for Phone_Status
       cfg = { ...(cfg || {}), url: p[1], key: p[2], device: dev };
-      await put('kv', cfg, 'cfg'); warn(''); show('', 'Phone jud raha hai...', '', pend ? pend + ' pending scan bhi jayenge' : ''); await loadList(true); sync(); beep(true);
-    } else if (!cfg) { show('warn', 'Pehle phone jodo', '', 'Office se setup QR scan karo'); beep(false); }
+      await put('kv', cfg, 'cfg'); warn(''); show('', 'Connecting phone...', '', pend ? pend + ' pending scans will also be sent' : ''); await loadList(true); sync(); beep(true);
+    } else if (!cfg) { show('warn', 'Connect the phone first', '', 'Scan the setup QR from the office'); beep(false); }
     else if (p[0] === 'ATT' && p.length === 4) await record(p[1], text, false);
-    else { show('bad', 'GALAT QR', '', 'Yeh company ka ID card nahi hai'); beep(false); }
-  } catch (e) { show('bad', 'SAVE NAHI HUA', '', 'Dobara scan karo. Phir bhi na ho to register mein likho. (' + e.message + ')'); beep(false); lastText = ''; }
-  lastAt = Date.now(); setTimeout(() => { busy = false; }, 1200);
-};
-const camera = async () => {
-  try { await new Html5Qrcode('reader', { formatsToSupport: [0], experimentalFeatures: { useBarCodeDetectorIfSupported: true }, verbose: false }).start({ facingMode: 'environment' }, { fps: 12, qrbox: (w, h) => { const s = Math.floor(Math.min(w, h) * .92); return { width: s, height: s }; } }, onScan, () => {}); }
-  catch (e) { $('reader').textContent = 'Camera nahi khula. Phone settings mein is app ko Camera permission do.'; }
+    else { show('bad', 'WRONG QR', '', 'This is not a company ID card'); beep(false); }
+  } catch (e) { show('bad', 'NOT SAVED', '', 'Scan again. If it still fails, write it in the register. (' + e.message + ')'); beep(false); lastText = ''; }
+  lastAt = Date.now(); setTimeout(() => { busy = false; resumeCam(); }, COOL_MS);
 };
 const hits = () => {
   const q = $('q').value.trim().toLowerCase(); $('hits').textContent = '';
   if (q.length < 2) return;
   Object.values(emps).filter((e) => !e.x && (e.n + ' ' + e.id).toLowerCase().includes(q)).slice(0, 12).forEach((e) => {
     const b = document.createElement('button'); b.className = 'p g'; b.textContent = e.n + ' (' + e.id + '), ' + e.d;
-    b.onclick = async () => { $('pick').hidden = true; try { await record(e.id, '', true); } catch (x) { show('bad', 'SAVE NAHI HUA', '', x.message); } }; $('hits').appendChild(b);
+    b.onclick = async () => { $('pick').hidden = true; try { await waitVideo(2500); await record(e.id, '', true); } catch (x) { show('bad', 'NOT SAVED', '', x.message); } }; $('hits').appendChild(b);
   });
 };
+$('go').onclick = () => camera();
 $('q').oninput = hits; $('close').onclick = () => { $('pick').hidden = true; };
-$('nocard').onclick = () => { $('q').value = ''; hits(); $('pick').hidden = false; $('q').focus(); };
-$('sync').onclick = async () => { $('sync').disabled = true; await sync(); $('sync').disabled = false; const p = +$('pend').textContent; show(p ? 'warn' : '', p ? p + ' scan pending' : 'Sab sync ho gaya', '', p ? 'Internet aate hi apne aap jayenge' : 'Pending 0'); };
+$('nocard').onclick = () => { camera(); $('q').value = ''; hits(); $('pick').hidden = false; $('q').focus(); }; // camera on, so the person's photo is taken
+$('sync').onclick = async () => { $('sync').disabled = true; await sync(); $('sync').disabled = false; const p = +$('pend').textContent; show(p ? 'warn' : '', p ? p + ' scans pending' : 'All synced', '', p ? 'They will go by themselves when internet is back' : 'Pending 0'); };
 $('upd').onclick = () => loadList(true);
 $('bak').onclick = async () => {
-  const esc = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"', shots = Object.fromEntries((await all('shot')).map((p) => [p.sid, p]));
-  const rows = (await all('scan')).sort((a, b) => a.t - b.t).map((s) => [s.sid, new Date(s.t).toLocaleString('en-IN'), s.eid, emps[s.eid] ? emps[s.eid].n : '', s.m ? 'MANUAL' : 'QR', s.done ? 'Sync ho gaya' : 'PENDING', shots[s.sid] ? shots[s.sid].file : '', shots[s.sid] ? (shots[s.sid].up > 0 ? 'Drive mein' : shots[s.sid].up < 0 ? 'Server ne mana kiya' : 'PENDING') : 'Photo nahi'].map(esc).join(','));
+  const esc = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const rows = [...SCANS.values()].sort((a, b) => a.t - b.t).map((s) => { const m = META.get(s.sid); return [s.sid, new Date(s.t).toLocaleString('en-IN'), s.eid, emps[s.eid] ? emps[s.eid].n : '', s.m ? 'MANUAL' : 'QR', s.done ? 'Synced' : 'PENDING', m ? m.file : '', m ? (m.up > 0 ? 'In Drive' : m.up < 0 ? 'Refused by server' : 'PENDING') : 'No photo'].map(esc).join(','); });
   const files = [{ name: 'scans.csv', data: new TextEncoder().encode('Scan ID,Time,Emp ID,Name,Method,Scan status,Photo file,Photo status\n' + rows.join('\n')) }];
-  for (const p of Object.values(shots)) files.push({ name: 'photos/' + p.file, data: new Uint8Array(await p.blob.arrayBuffer()) });
+  for (const m of META.values()) { const sh = await get('shot', m.sid); if (sh) files.push({ name: 'photos/' + m.file, data: new Uint8Array(await sh.blob.arrayBuffer()) }); }
   const a = document.createElement('a'); a.href = URL.createObjectURL(zip(files)); a.download = 'attendance_backup_' + parts(Date.now()).day + '.zip'; a.click();
 };
-const clean = async () => { // 14 din purana sirf tab mitao jab sheet/Drive mein pahunch chuka ho
+/** Delete data older than 14 days, but only when it already reached the sheet / Drive. */
+const clean = async () => {
   const old = Date.now() - KEEP_DAYS * 864e5;
-  for (const s of await all('scan')) if (s.done && s.t < old) await tx('scan', 'readwrite', (o) => o.delete(s.sid));
-  for (const p of await all('shot')) if (p.up && p.t < old) await tx('shot', 'readwrite', (o) => o.delete(p.sid));
+  for (const s of [...SCANS.values()]) if (s.done && s.t < old) { await del('scan', s.sid); SCANS.delete(s.sid); }
+  for (const m of [...META.values()]) if (m.up && m.t < old) { await del('shot', m.sid); await del('meta', m.sid); META.delete(m.sid); }
+  BYDAY.clear(); SCANS.forEach(index);
 };
 (async () => {
   db = await openDb(); if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   cfg = (await get('kv', 'cfg')) || null; emps = (await get('kv', 'emps')) || {};
+  (await all('scan')).forEach((s) => SCANS.set(s.sid, s)); (await all('meta')).forEach((m) => META.set(m.sid, m)); SCANS.forEach(index); // once, at start
+  for (const s of SCANS.values()) if (s.pp) await putScan({ ...s, pp: 0 }); // photo was not finished (app closed): send the scan anyway
   if (cfg && cfg.company) $('co').textContent = cfg.company;
   await clean();
-  await stats(); show('', cfg ? 'Ready' : 'Phone jodo', '', cfg ? 'ID card ka QR camera ke saamne rakho' : 'Office ki sheet se setup QR scan karo');
-  camera(); if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
-  const tick = async () => { await stats(); if (Date.now() % 864e5 < 6e4) clean(); if (!navigator.onLine) return; await sync(); await upload(); if (cfg && Date.now() - contactAt > 6e5) { try { const r = await api({ action: 'ping', device: cfg.device, now: Date.now(), pending: (await all('scan')).filter((s) => !s.done).length, photoPending: (await all('shot')).filter((x) => !x.up).length }); if (r.ok) { contactAt = Date.now(); clock(r.serverNow); } } catch (e) { /* internet nahi */ } } if (cfg && Date.now() - ((await get('kv', 'listAt')) || 0) > 36e5) loadList(); };
+  await stats(); show('', cfg ? 'Ready' : 'Connect phone', '', cfg ? 'Press SCAN, then hold the ID card QR in front of the camera' : 'Press SCAN and scan the setup QR from the office sheet');
+  if ('serviceWorker' in navigator) { // a new app version: reload once by itself when it is ready
+    const had = !!navigator.serviceWorker.controller; let done = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !done && !busy) { done = true; location.reload(); } });
+    navigator.serviceWorker.register('sw.js').then((r) => r.update()).catch(() => {});
+  }
+  const tick = async () => { await stats(); if (Date.now() % 864e5 < 6e4) clean(); if (!navigator.onLine) return; await sync(); await upload(); if (cfg && Date.now() - contactAt > 6e5) { try { const r = await api({ action: 'ping', device: cfg.device, now: Date.now(), pending: [...SCANS.values()].filter((s) => !s.done).length, photoPending: pendingPhotos() }); if (r.ok) { contactAt = Date.now(); clock(r.serverNow); } } catch (e) { /* no internet */ } } if (cfg && Date.now() - ((await get('kv', 'listAt')) || 0) > 36e5) loadList(); };
   tick(); setInterval(tick, 60000); addEventListener('online', tick); addEventListener('offline', stats);
-})().catch((e) => show('bad', 'App nahi khuli', '', e.message));
+})().catch((e) => show('bad', 'App did not open', '', e.message));
 </script></body></html>
